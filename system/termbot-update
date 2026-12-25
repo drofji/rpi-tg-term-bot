@@ -1,0 +1,728 @@
+#!/usr/bin/python3 -I
+"""Root updater and client of one bot. Installed root-owned in /usr/local/bin.
+
+It never executes anything from the repository: it copies a fixed list of Python
+files out of a bare clone and only compiles them, as nobody, to check the syntax.
+It reads no environment variables and takes no options.
+"""
+import contextlib
+import fcntl
+import io
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tokenize
+import unicodedata
+
+# --- profile ---
+NAME = "termbot"
+REPO_URL = "https://github.com/drofji/rpi-tg-term-bot"
+BRANCH = "main"
+SYSTEM_VERSION = 1
+FILES = ("bot.py", "stats.py", "guard.py", "updates.py")
+SOCKET_MAY_INSTALL = False      # only root (the unlocked terminal bot) may install
+WAIT_FOR_IDLE = False           # a running command refuses the installation
+# --- end profile ---
+
+MAIN_FILE = "bot.py"
+HASH = re.compile(r"[0-9a-f]{40}")
+MAX_FILE = 1_000_000
+MAX_DIFF = 1_000_000
+CHECK_EVERY = 30
+WAIT_LIMIT = 6 * 3600
+BUSY_GRACE = 30
+HEALTH_LIMIT = 90
+STABLE = 20
+KEEP_RELEASES = 3
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+GIT_ENV = dict(CLEAN_ENV, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+               GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+NOBODY = ("/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs")
+COMPILE = "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec', dont_inherit=True)"
+
+
+class Refused(Exception):
+    """A request that cannot be carried out; the text is the error code."""
+
+
+def systemctl(*args, timeout=120):
+    return subprocess.run(["/usr/bin/systemctl", *args], env=CLEAN_ENV, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, errors="replace", timeout=timeout)
+
+
+def telegram_reachable():
+    try:
+        with socket.create_connection(("api.telegram.org", 443), timeout=10):
+            return True
+    except OSError:
+        return False
+
+
+def one_line(text, limit=100):
+    text = "".join(" " if unicodedata.category(c)[0] == "C" else c for c in text)
+    return text.strip()[:limit]
+
+
+def write_file(path, data, mode=0o644):
+    """Atomic replacement that survives a power failure."""
+    tmp = path + ".tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    sync_dir(os.path.dirname(path))
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+class Updater:
+    def __init__(self, name=NAME, url=REPO_URL, opt=None, state=None, unit_dir="/etc/systemd/system",
+                 protocols="https", systemctl=systemctl, clock=time.time, sleep=time.sleep,
+                 reachable=telegram_reachable, drop=NOBODY, may_install=SOCKET_MAY_INSTALL,
+                 wait_for_idle=WAIT_FOR_IDLE, files=FILES):
+        self.files = files
+        self.name, self.url, self.protocols = name, url, protocols
+        self.opt = opt or "/opt/" + name
+        self.state = state or "/var/lib/%s-update" % name
+        self.private = os.path.join(self.state, "private")
+        self.repo = os.path.join(self.private, "repo.git")
+        self.backup = os.path.join(self.private, "backup")
+        self.releases = os.path.join(self.opt, "releases")
+        self.current = os.path.join(self.opt, "current")
+        self.unit_dir = unit_dir
+        self.systemctl, self.clock, self.sleep = systemctl, clock, sleep
+        self.reachable, self.drop = reachable, drop
+        self.may_install, self.wait_for_idle = may_install, wait_for_idle
+
+    # ----- files and status
+
+    def path(self, *parts):
+        return os.path.join(self.private, *parts)
+
+    def read_json(self, path):
+        try:
+            data = json.loads(read_bytes(path) or b"{}")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def status(self):
+        return self.read_json(os.path.join(self.state, "status.json"))
+
+    def set_status(self, **changes):
+        data = self.status()
+        data.setdefault("state", "idle")
+        data.update(changes)
+        data = {k: v for k, v in data.items() if v is not None}
+        write_file(os.path.join(self.state, "status.json"), json.dumps(data, indent=1).encode())
+
+    def release_of(self, link_value):
+        name = os.path.basename(link_value or "")
+        return name if HASH.fullmatch(name) else None
+
+    def installed(self):
+        try:
+            return self.release_of(os.readlink(self.current))
+        except OSError:
+            return None
+
+    def previous(self):
+        value = (read_bytes(self.path("previous")) or b"").decode("ascii", "replace").strip()
+        return value if HASH.fullmatch(value) and os.path.isdir(os.path.join(self.releases, value)) else None
+
+    @contextlib.contextmanager
+    def lock(self, wait=0):
+        os.makedirs(self.private, 0o700, exist_ok=True)
+        with open(self.path("lock"), "a") as f:
+            deadline = self.clock() + wait
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if self.clock() >= deadline:
+                        raise Refused("busy") from None
+                    self.sleep(1)
+            # Nobody else is working: a leftover state comes from a killed run.
+            if self.status().get("state") in ("waiting", "installing"):
+                self.set_status(state="idle")
+            yield
+
+    # ----- git (objects only, never a checkout)
+
+    def git(self, *args, ok=(0,)):
+        command = ["/usr/bin/git", "--git-dir=" + self.repo, "-c", "core.hooksPath=/dev/null",
+                   "-c", "core.attributesFile=/dev/null", "-c", "gc.auto=0",
+                   "-c", "transfer.fsckObjects=true", *args]
+        try:
+            done = subprocess.run(command, env=dict(GIT_ENV, GIT_ALLOW_PROTOCOL=self.protocols),
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise Refused("git %s timed out" % args[0]) from None
+        if done.returncode not in ok:
+            lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise Refused(one_line("git %s: %s" % (args[0], lines[-1] if lines else done.returncode), 300))
+        return done
+
+    def fetch(self):
+        if not os.path.isdir(self.repo):
+            os.makedirs(self.private, 0o700, exist_ok=True)
+            self.git("init", "--quiet", "--bare")
+        self.git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", self.url,
+                 "+refs/heads/%s:refs/heads/%s" % (BRANCH, BRANCH))
+        return self.git("rev-parse", "--verify", "refs/heads/%s^{commit}" % BRANCH).stdout.decode().strip()
+
+    def is_ancestor(self, old, new):
+        return self.git("merge-base", "--is-ancestor", old, new, ok=(0, 1, 128)).returncode == 0
+
+    def blob(self, commit, path):
+        """Content of a regular file in a commit."""
+        entry = self.git("ls-tree", "-z", "-l", commit, "--", path).stdout.split(b"\0")[0]
+        if not entry:
+            raise Refused("missing file: " + path)
+        mode, kind, oid, size = entry.split(b"\t", 1)[0].split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise Refused("not a regular file: " + path)
+        if int(size) > MAX_FILE:
+            raise Refused("file too large: " + path)
+        return self.git("cat-file", "blob", oid.decode()).stdout
+
+    def validate(self, commit):
+        """(files, version, required system version) of an installable commit."""
+        files = {name: self.blob(commit, "bot/" + name) for name in self.files}
+        for name, data in files.items():
+            # What was reviewed as text must be what Python runs: UTF-8 only.
+            try:
+                encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
+                data.decode("utf-8")
+            except (SyntaxError, UnicodeDecodeError):
+                raise Refused("not UTF-8: " + name) from None
+            if encoding not in ("utf-8", "utf-8-sig"):
+                raise Refused("not UTF-8: " + name)
+        text = files[MAIN_FILE].decode("utf-8-sig")
+        version = re.search(r'^__version__ = ["\']([0-9A-Za-z.+-]{1,32})["\']\s*(?:#.*)?$', text, re.M)
+        requires = re.search(r"^REQUIRES_SYSTEM = ([0-9]{1,6})\s*(?:#.*)?$", text, re.M)
+        if not version or not requires:
+            raise Refused("__version__ or REQUIRES_SYSTEM missing")
+        for name, data in files.items():
+            self.check_syntax(name, data)
+        return files, version[1], int(requires[1])
+
+    def check_syntax(self, name, data):
+        try:
+            done = subprocess.run([*self.drop, "/usr/bin/python3", "-I", "-c", COMPILE, name], input=data,
+                                  env=CLEAN_ENV, cwd="/", capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise Refused("syntax check timed out: " + name) from None
+        if done.returncode:
+            raise Refused("syntax error: " + name)
+
+    # ----- check
+
+    def check(self, requested=False):
+        with self.lock():
+            return self._check(requested)
+
+    def _check(self, requested):
+        now = self.clock()
+        if requested:
+            self.set_status(requested_at=now)
+        status = self.status()
+        if 0 <= now - status.get("checked_at", 0) < CHECK_EVERY:
+            return {"ok": True, "checked": False}
+        self.set_status(checked_at=now)
+        try:
+            head = self.fetch()
+        except Refused as e:        # offline: the old candidate stays
+            self.set_status(error=str(e))
+            return {"error": str(e)}
+        try:
+            self.describe(head)
+        except Refused as e:
+            self.clear_candidate()
+            self.set_status(error=str(e), state="idle")
+            return {"error": str(e)}
+        return {"ok": True, "checked": True}
+
+    def clear_candidate(self):
+        self.set_status(candidate=None, candidate_version=None, subject=None, date=None, files=None,
+                        other_files=None, rewritten=None)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(self.state, "candidate.diff"))
+
+    def has_commit(self, commit):
+        return bool(commit) and self.git("cat-file", "-e", commit + "^{commit}", ok=(0, 1, 128)).returncode == 0
+
+    def changed(self, old, new):
+        if self.has_commit(old):
+            out = self.git("diff", "--name-only", "--no-renames", "-z", old, new).stdout
+        else:
+            out = self.git("ls-tree", "-r", "--name-only", "-z", new).stdout
+        return [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
+
+    def describe(self, head):
+        installed = self.installed()
+        system_base = (read_bytes(self.path("system_commit")) or b"").decode().strip() or installed
+        system_changed = any(p.startswith("system/") or p == "install.sh"
+                             for p in self.changed(system_base, head))
+        paths = [] if head == installed else self.changed(installed, head)
+        ours = {"bot/" + name for name in self.files}
+        files = [p for p in paths if p in ours]
+        self.set_status(installed=installed, system_changed=system_changed, error=None)
+        if not files and not any(p.startswith("system/") or p == "install.sh" for p in paths):
+            self.clear_candidate()
+            self.set_status(state="idle")
+            return
+        _, version, requires = self.validate(head)
+        subject, date = self.git("show", "-s", "--no-show-signature", "--format=%s%x00%cI",
+                                 head).stdout.decode("utf-8", "replace").rstrip("\n").split("\0")[-2:]
+        base = installed if self.has_commit(installed) else self.git(
+            "hash-object", "-t", "tree", "/dev/null").stdout.decode().strip()
+        # --text: attributes from the repository must not hide a change as "binary".
+        diff = self.git("diff", "--text", "--no-textconv", "--no-ext-diff", "--no-color", "--no-renames",
+                        base, head).stdout
+        if len(diff) > MAX_DIFF:
+            diff = diff[:MAX_DIFF] + b"\n[diff truncated]\n"
+        write_file(os.path.join(self.state, "candidate.diff"), diff)
+        self.set_status(
+            state="needs_root" if requires > SYSTEM_VERSION else "idle",
+            candidate=head, candidate_version=version, subject=one_line(subject), date=one_line(date, 40),
+            files=[one_line(p) for p in files][:200],
+            other_files=[one_line(p) for p in paths if p not in ours][:200],
+            rewritten=bool(installed) and not self.is_ancestor(installed, head))
+
+    # ----- requests
+
+    def accept(self, commit):
+        """Is this commit the reviewed candidate?"""
+        status = self.status()
+        if not HASH.fullmatch(commit) or status.get("candidate") != commit:
+            raise Refused("not_candidate")
+        if status.get("state") == "needs_root":
+            raise Refused("needs_root")
+
+    def request_install(self, commit, root=False):
+        """Start the installation in its own unit, so that it survives the bot restart."""
+        if not (root or self.may_install):
+            raise Refused("not_allowed")
+        with self.lock():
+            self.accept(commit)
+            done = self.systemctl("start", "--no-block", "%s-update-install@%s.service" % (self.name, commit))
+        if done.returncode:
+            raise Refused("could not start the installation")
+        return {"ok": True, "started": True}
+
+    def handle(self, line):
+        """One protocol line from the socket."""
+        try:
+            if line == b"check\n":
+                return self.check(requested=True)
+            match = re.fullmatch(rb"install ([0-9a-f]{40})\n", line)
+            if match:
+                return self.request_install(match[1].decode())
+            return {"error": "bad_request"}
+        except Refused as e:
+            return {"error": str(e)}
+        except Exception as e:
+            print("request failed:", repr(e), file=sys.stderr)
+            return {"error": "internal: " + type(e).__name__}
+
+    # ----- service
+
+    def show(self):
+        done = self.systemctl("show", self.name + ".service", "-p", "ActiveState", "-p", "MainPID",
+                              "-p", "NRestarts", "-p", "StatusText", "-p", "ControlGroup")
+        return dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+
+    def busy(self):
+        unit = self.show()
+        if unit.get("ActiveState") not in ("active", "activating", "reloading"):
+            return 0
+        match = re.search(r"\bbusy=(\d+)", unit.get("StatusText", ""))
+        return int(match[1]) if match else 0
+
+    def wait_idle(self):
+        """True once the bot is idle and has been told to queue new work."""
+        deadline = self.clock() + (WAIT_LIMIT if self.wait_for_idle else BUSY_GRACE)
+        while True:
+            if not self.busy():
+                self.set_status(state="installing")
+                self.sleep(3)
+                if not self.busy():
+                    return True
+            if self.wait_for_idle:
+                self.set_status(state="waiting")
+            else:
+                self.set_status(state="idle")
+            if self.clock() >= deadline:
+                return False
+            self.sleep(5)
+
+    def restart(self):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.systemctl("restart", self.name + ".service")
+
+    def healthy(self):
+        """'ok', 'ok_offline' or None after a restart."""
+        deadline = self.clock() + HEALTH_LIMIT
+        baseline = pid = since = None
+        while True:
+            unit, now = self.show(), self.clock()
+            if baseline is None:
+                baseline = unit.get("NRestarts")
+            if unit.get("NRestarts") != baseline:
+                return None
+            active = unit.get("ActiveState") == "active" and unit.get("MainPID", "0") != "0"
+            if not active or unit.get("MainPID") != pid:
+                pid, since = (unit.get("MainPID"), now) if active else (None, None)
+            stable = since is not None and now - since >= STABLE
+            polling = unit.get("StatusText", "").startswith("polling")
+            if stable and polling:
+                return "ok"
+            if now >= deadline:
+                return "ok_offline" if stable and not self.reachable() else None
+            self.sleep(2)
+
+    # ----- switching releases
+
+    def write_release(self, commit, files):
+        os.makedirs(self.releases, 0o755, exist_ok=True)
+        final = os.path.join(self.releases, commit)
+        if self.installed() == commit:
+            return
+        tmp = final + ".tmp"
+        for leftover in (tmp, final):
+            if os.path.lexists(leftover):
+                shutil.rmtree(leftover)
+        os.mkdir(tmp)
+        os.chmod(tmp, 0o755)
+        for name, data in files.items():
+            write_file(os.path.join(tmp, name), data)
+        os.rename(tmp, final)
+        sync_dir(self.releases)
+
+    def point(self, commit):
+        tmp = self.current + ".tmp"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        os.symlink("releases/" + commit, tmp)
+        os.replace(tmp, self.current)
+        sync_dir(self.opt)
+
+    def version_of(self, commit):
+        data = read_bytes(os.path.join(self.releases, commit or "", MAIN_FILE)) or b""
+        match = re.search(rb'^__version__ = ["\']([0-9A-Za-z.+-]{1,32})["\']', data, re.M)
+        return match[1].decode() if match else None
+
+    def remember(self, commit, previous):
+        """Bookkeeping once `commit` is the installed release."""
+        if previous and previous != commit:
+            write_file(self.path("previous"), previous.encode(), 0o600)
+        if os.path.isdir(self.repo):        # keep the objects after a rewritten history
+            self.git("update-ref", "refs/installed", commit, ok=(0, 1, 128))
+        keep = {commit, self.previous()}
+        releases = sorted((e for e in os.scandir(self.releases) if HASH.fullmatch(e.name)),
+                          key=lambda e: e.stat().st_mtime, reverse=True)
+        others = [e for e in releases if e.name not in keep]
+        for entry in others[max(KEEP_RELEASES - len(keep - {None}), 0):]:
+            shutil.rmtree(entry.path, ignore_errors=True)
+
+    def finish(self, result, failed=None):
+        installed = self.installed()
+        self.set_status(state="idle", result=result, failed=failed, installed=installed,
+                        installed_version=self.version_of(installed))
+        if self.status().get("candidate") == installed:
+            self.clear_candidate()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path("transaction.json"))
+
+    def restore_legacy(self):
+        saved = read_bytes(os.path.join(self.backup, self.name + ".service"))
+        if saved is None:
+            raise Refused("no saved old unit")
+        write_file(os.path.join(self.unit_dir, self.name + ".service"), saved)
+        self.systemctl("daemon-reload")
+
+    def verify(self, old, new):
+        """`current` points to `new`: check the service, otherwise go back to `old`."""
+        result = self.healthy()
+        if result:
+            self.remember(new, old)
+            self.finish(result)
+            return result
+        if old and old != new:
+            self.point(old)
+            self.restart()
+            self.healthy()
+            self.finish("rolled_back", new)
+            return "rolled_back"
+        try:                        # first installation: bring back the old unit
+            self.restore_legacy()
+        except (Refused, OSError):
+            self.finish("failed", new)
+            return "failed"
+        self.restart()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path("previous"))
+        self.finish("legacy", new)
+        return "legacy"
+
+    def switch(self, old, new):
+        write_file(self.path("transaction.json"), json.dumps({"from": old, "to": new}).encode(), 0o600)
+        self.point(new)
+        self.restart()
+        return self.verify(old, new)
+
+    def recover(self):
+        """Finish a switch that was interrupted, for example by a power failure."""
+        transaction = self.read_json(self.path("transaction.json"))
+        if not transaction:
+            return
+        old, new = transaction.get("from"), transaction.get("to")
+        if new and self.installed() == new:
+            self.verify(old if old and HASH.fullmatch(old) else None, new)
+        else:
+            self.finish("interrupted")
+
+    def local_changes(self, commit):
+        for name in self.files:
+            data = read_bytes(os.path.join(self.current, name))
+            try:
+                expected = self.blob(commit, "bot/" + name)
+            except Refused:
+                expected = None
+            if data != expected:
+                return True
+        return False
+
+    def run_install(self, commit):
+        with self.lock(wait=60):
+            self.recover()
+            self.accept(commit)
+            try:
+                files, _, requires = self.validate(commit)
+                if requires > SYSTEM_VERSION:
+                    raise Refused("needs_root")
+                old = self.installed()
+                if not old or self.local_changes(old):
+                    self.set_status(result="local_changes")
+                    return "local_changes"
+                if not self.wait_idle():
+                    result = "timed_out" if self.wait_for_idle else "busy"
+                    self.set_status(state="idle", result=result)
+                    return result
+                self.write_release(commit, files)
+                return self.switch(old, commit)
+            except Refused as e:
+                self.set_status(error=str(e))
+                raise
+            finally:
+                if self.status().get("state") in ("waiting", "installing"):
+                    self.set_status(state="idle")
+
+    # ----- root commands
+
+    def bootstrap(self, commit):
+        """Used by install.sh: create the release of the checked-out commit, without restarting."""
+        if not HASH.fullmatch(commit):
+            raise Refused("bad hash")
+        with self.lock(wait=300):
+            head = self.fetch()
+            if not self.has_commit(commit) or not self.is_ancestor(commit, head):
+                raise Refused("commit %s is not in %s on GitHub (not pushed?)" % (commit[:12], BRANCH))
+            files, _, requires = self.validate(commit)
+            if requires > SYSTEM_VERSION:
+                raise Refused("this commit needs a newer system version")
+            old = self.installed()
+            if self.status().get("result") in ("legacy", "failed"):
+                old = None          # that release never ran: no way back to it
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.path("previous"))
+            self.write_release(commit, files)
+            self.point(commit)
+            write_file(self.path("system_commit"), commit.encode(), 0o600)
+            self.remember(commit, old)
+            self.clear_candidate()
+            self.set_status(state="idle", installed=commit, installed_version=self.version_of(commit),
+                            system_changed=False, result=None, failed=None, error=None)
+
+    def old_claude_running(self):
+        """The bot before 0.1.0 reports no busy count: look for Claude processes."""
+        unit = self.show()
+        if unit.get("ActiveState") != "active" or "busy=" in unit.get("StatusText", ""):
+            return False
+        group = unit.get("ControlGroup", "")
+        procs = read_bytes("/sys/fs/cgroup%s/cgroup.procs" % group) if group else None
+        for pid in (procs or b"").split():
+            args = (read_bytes("/proc/%d/cmdline" % int(pid)) or b"").split(b"\0")
+            if b"stream-json" in args and b"claude" in args[0] + b" ".join(args[1:2]):
+                return True
+        return False
+
+    def activate(self):
+        """Used by install.sh: restart into the bootstrapped release and verify it."""
+        with self.lock(wait=7 * 3600):
+            new = self.installed()
+            if not new:
+                raise Refused("nothing to activate")
+            try:
+                if self.wait_for_idle:
+                    deadline = self.clock() + WAIT_LIMIT
+                    while self.old_claude_running() and self.clock() < deadline:
+                        self.set_status(state="waiting")
+                        self.sleep(10)
+                    self.wait_idle()        # after the time limit: switch anyway
+                return self.switch(self.previous(), new)
+            finally:
+                if self.status().get("state") in ("waiting", "installing"):
+                    self.set_status(state="idle")
+
+    def rollback(self):
+        with self.lock():
+            old, new = self.installed(), self.previous()
+            if not new or new == old:
+                raise Refused("there is no previous release")
+            self.point(new)
+            write_file(self.path("previous"), old.encode(), 0o600)
+            self.finish("manual_rollback", old)
+            self.systemctl("restart", "--no-block", self.name + ".service")
+
+    def legacy(self):
+        with self.lock():
+            self.restore_legacy()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.path("transaction.json"))
+            self.set_status(state="idle", result="legacy")
+            self.systemctl("restart", "--no-block", self.name + ".service")
+
+
+
+# ----- command line
+
+def ask(line):
+    """Client side of the socket; works for every member of its group."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(180)
+            sock.connect("/run/%s-update.sock" % NAME)
+            sock.sendall(line.encode() + b"\n")
+            answer = sock.makefile("rb").readline(65536)
+        return json.loads(answer)
+    except (OSError, ValueError) as e:
+        return {"error": "updater not reachable: %s" % e}
+
+
+def serve(updater):
+    """One connection, handed over by systemd as stdin and stdout."""
+    line, deadline = b"", time.monotonic() + 5
+    while b"\n" not in line and len(line) <= 64:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([0], [], [], left)[0]:
+            break
+        chunk = os.read(0, 65)
+        if not chunk:
+            break
+        line += chunk
+    answer = updater.handle(line if len(line) <= 64 else b"")
+    with contextlib.suppress(OSError):
+        os.write(1, json.dumps(answer).encode() + b"\n")
+
+
+USAGE = """usage: {n}-update status | check | update
+root:  {n}-update install HASH | rollback | legacy | bootstrap HASH"""
+
+
+def main(argv):
+    os.umask(0o022)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # Turn a stop request into an exception, so that states are reset.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    updater = Updater()
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
+    commit = args[0] if len(args) == 1 else None
+    root = os.geteuid() == 0
+    public = {"status": 0, "check": 0, "update": 0}
+    private = {"serve": 0, "run-check": 0, "run-install": 1, "install": 1, "bootstrap": 1,
+               "activate": 0, "rollback": 0, "legacy": 0}
+    if {**public, **private}.get(command) != len(args):
+        print(USAGE.format(n=NAME), file=sys.stderr)
+        return 2
+    if command in private and not root:
+        print("This command needs root.", file=sys.stderr)
+        return 1
+    try:
+        if command == "status":
+            print(json.dumps(updater.status(), indent=1))
+        elif command in ("check", "update"):
+            answer = ask("check")
+            status = updater.status()
+            candidate = status.get("candidate")
+            if command == "update" and "error" not in answer and candidate and SOCKET_MAY_INSTALL:
+                answer = ask("install " + candidate)
+            if "error" in answer:
+                print("Failed: " + answer["error"], file=sys.stderr)
+                return 1
+            if not candidate:
+                print("Up to date.")
+            else:
+                print("Update %s: %s" % (status.get("candidate_version"), status.get("subject")))
+                if status.get("state") == "needs_root":
+                    print("It needs new system files: pull as root and run install.sh again.")
+                elif command == "update":
+                    print("Installation started." if SOCKET_MAY_INSTALL
+                          else "Confirm it in the Terminal bot.")
+        elif command == "serve":
+            serve(updater)
+        elif command == "run-check":
+            with updater.lock():
+                updater.recover()
+                updater._check(False)
+        elif command == "run-install":
+            print("result:", updater.run_install(commit))
+        elif command == "install":
+            updater.request_install(commit, root=True)
+            print("Installation started.")
+        elif command == "bootstrap":
+            updater.bootstrap(commit)
+        elif command == "activate":
+            print("result:", updater.activate())
+        else:
+            getattr(updater, command)()
+            print("Done, the bot is restarting.")
+    except Refused as e:
+        if str(e) == "busy" and command == "run-check":
+            return 0
+        print("Failed: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

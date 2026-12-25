@@ -1,0 +1,21 @@
+#!/bin/bash
+# Run as root: shows the authenticator QR code. "termbot-2fa new" creates a new secret.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "Run it as root."; exit 1; }
+# Inside the terminal bot the secret would end up in the chat.
+if grep -q '/termbot\.service' /proc/self/cgroup; then
+    echo "Do not run this inside the Terminal bot. Use SSH or the console."
+    exit 1
+fi
+F=/etc/termbot/totp
+if [ "${1:-}" = new ] || [ ! -s "$F" ]; then
+    mkdir -p -m 700 /etc/termbot
+    (umask 077; python3 -I -c 'import base64,secrets; print(base64.b32encode(secrets.token_bytes(20)).decode())' > "$F")
+    if systemctl is-active -q termbot; then systemctl restart termbot; fi
+fi
+S=$(cat "$F")
+if command -v qrencode >/dev/null; then
+    qrencode -t UTF8 "otpauth://totp/RPi5-Terminal?secret=$S&issuer=RPi5"
+fi
+echo "Key for manual entry: $S"
+echo "Add it to your authenticator app. Do not share, photograph or paste it into a chat."

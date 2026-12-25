@@ -1,0 +1,9 @@
+[Unit]
+Description=Regular update check for the Telegram terminal bot
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=12h
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Install an update of the Telegram terminal bot (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/termbot-update run-install %i
+TimeoutStartSec=7h
+ProtectSystem=strict
+ReadWritePaths=/opt/termbot /var/lib/termbot-update
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Enough to drop to nobody for the syntax check; root owns everything it writes.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# AF_UNIX: systemctl talks to systemd. AF_NETLINK: name resolution.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitFSIZE=50M

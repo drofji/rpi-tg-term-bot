@@ -1,0 +1,29 @@
+[Unit]
+Description=Telegram terminal bot
+Wants=network-online.target
+After=network-online.target
+
+# No sandboxing options here on purpose: they would also apply to the sudo commands.
+[Service]
+Type=notify
+NotifyAccess=main
+User=termbot
+WorkingDirectory=/home/termbot
+Environment=HOME=/home/termbot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LANG=C.UTF-8
+EnvironmentFile=/etc/termbot/config.env
+LoadCredential=token:/etc/termbot/token
+LoadCredential=totp:/etc/termbot/totp
+StateDirectory=termbot
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -uI /opt/termbot/current/bot.py
+Restart=always
+RestartSec=5
+# The bot survives memory pressure; its commands reset this to 0.
+OOMScoreAdjust=-300
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

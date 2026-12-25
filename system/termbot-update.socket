@@ -1,0 +1,15 @@
+[Unit]
+Description=Update requests for the Telegram terminal bot
+
+[Socket]
+ListenStream=/run/termbot-update.sock
+Accept=yes
+# install.sh sets the user and group in a drop-in.
+SocketMode=0660
+MaxConnections=4
+# Slows down floods without ever switching the socket off.
+PollLimitIntervalSec=10s
+PollLimitBurst=5
+
+[Install]
+WantedBy=sockets.target

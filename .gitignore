@@ -1,0 +1,4 @@
+# Dotfiles stay local
+.*
+!.gitignore
+__pycache__/
