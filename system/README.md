@@ -4,6 +4,8 @@
 change, pull as root and run `install.sh` again (read the changes first).
 
 - `termbot.service`: the bot.
+- `termbot-approval.socket`: command requests from other local programs, started
+  together with the bot.
 - `termbot-update`: root updater and client (`/usr/local/bin`).
 - `termbot-update.socket`, `termbot-update@.service`: requests from unprivileged users.
 - `termbot-update-install@.service`: one installation, in its own cgroup.
@@ -20,6 +22,7 @@ change, pull as root and run `install.sh` again (read the changes first).
 - `/etc/termbot/config.env`: settings, mode 0600.
 - `/run/termbot-update.sock`: mode 0660, owner `termbot`, group `claudebot`
   (set by `install.sh` in a drop-in; `root` where the user does not exist).
+- `/run/termbot-approval.sock`: the same owner, group and mode. No network port.
 
 ## Commands
 
@@ -38,6 +41,17 @@ Only root may install. The unlocked Terminal bot does that with
 The `claudebot` user can only ask for a check.
 
 The socket takes one line: `check` or `install <40 hex>`. The answer is one JSON line.
+
+## Command requests
+
+Other local programs can ask the bot to run commands. They can only submit, query and
+cancel a request; approving happens in Telegram. The bot also checks the sender's
+user id: only the users in `REQUEST_USERS` in `config.env` (default `claudebot`) are
+answered, not root and not `termbot`.
+
+If the `claudebot` user is created after the installation, run `install.sh` again so
+that its group gets access. Do not start the socket by hand while the bot runs:
+systemd refuses that. Restart `termbot` instead.
 
 ## Updating
 

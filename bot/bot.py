@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import pty
+import pwd
 import re
 import secrets
 import select
@@ -29,12 +30,13 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # python -I leaves it out
+import approvals  # noqa: E402
 import guard  # noqa: E402
 import stats  # noqa: E402
 import updates  # noqa: E402
 
-__version__ = "0.1.0"
-REQUIRES_SYSTEM = 1
+__version__ = "0.2.0"
+REQUIRES_SYSTEM = 2
 
 NAME = "termbot"
 UPDATER = "/usr/local/bin/termbot-update"
@@ -54,6 +56,8 @@ LOCKOUT = 15 * 60        # doubles with every further lockout
 MAX_LOCKOUT = 4 * 3600
 MAX_AGE = 120            # ignore messages older than this (e.g. after downtime)
 CONFIRM_TTL = 60
+REVIEW_TTL = 10 * 60     # how long the buttons under a request work
+LATER_CODE_TTL = 120     # time for a second or further code of one request
 KEEP = 2_000_000         # bytes of output kept per command
 KEEP_RESULTS = 10
 NOTICE_EVERY = 60
@@ -102,6 +106,9 @@ installing_since = None
 polling = False
 cwd = str(HOME)
 state = {}
+store = None                    # requests from programs; None without their socket
+review = None                   # the request on screen that may be approved or rejected
+batch = None                    # the approved request that is running
 
 
 def configure():
@@ -230,7 +237,8 @@ def markup(text, pre):
     return f"<pre>{body}</pre>" if pre else body
 
 
-def send(text, rows=None, pre=False):
+def send(text, rows=None, pre=False, raw=False):
+    """`raw`: the text is ready-made HTML."""
     extra = {}
     if rows:
         extra["reply_markup"] = inline(rows)
@@ -238,7 +246,7 @@ def send(text, rows=None, pre=False):
         names = list(BUTTONS)
         extra["reply_markup"] = {"keyboard": [[{"text": t} for t in names[i:i + 3]] for i in range(0, len(names), 3)],
                                  "resize_keyboard": True, "is_persistent": True}
-    return api("sendMessage", chat_id=ALLOWED, text=markup(text, pre), parse_mode="HTML",
+    return api("sendMessage", chat_id=ALLOWED, text=text if raw else markup(text, pre), parse_mode="HTML",
                link_preview_options={"is_disabled": True}, **extra)
 
 
@@ -306,9 +314,10 @@ def is_unlocked():
 
 
 def set_lock(locked):
-    global unlocked_at, last_active
+    global unlocked_at, last_active, review
     unlocked_at = last_active = float("-inf") if locked else time.monotonic()
     pending.clear()
+    review = None
 
 
 def code_error(result):
@@ -328,6 +337,8 @@ def unlock(code):
     log("AUDIT unlocked")
     send(f"🔓 Unlocked. Locks again after {IDLE // 60} minutes of inactivity.\n"
          "Send a command or use the buttons below.")
+    if store and store.waiting():
+        show_requests()
 
 
 # ---------------------------------------------------------------- Commands
@@ -363,8 +374,10 @@ def clean(data):
 
 
 class Job:
-    def __init__(self, command, ask=False, note=""):
+    def __init__(self, command, ask=False, note="", title=None):
         self.command, self.ask, self.note = command, ask, note
+        # A title is only given to commands of a request from a program.
+        self.title, self.request = title or command, title is not None
         self.start, self.out = time.time(), bytearray()
         self.cut = self.stopped = self.closed = False
         self.head = ""
@@ -453,7 +466,7 @@ class Job:
 def report_busy():
     """Tell the updater whether a command is running."""
     if polling:
-        updates.notify(f"polling busy={int(job is not None)}")
+        updates.notify(f"polling busy={int(job is not None or batch is not None)}")
 
 
 def installing():
@@ -470,7 +483,7 @@ def installing():
 def start(command, ask=False, note=""):
     global job
     with lock:
-        if job:
+        if job or batch:
             return send("A command is already running. /stop cancels it.")
         pending.clear()
         # Busy first, then the status: the updater reads them in the opposite order.
@@ -488,7 +501,10 @@ def start(command, ask=False, note=""):
 
 
 def result_rows(rid):
-    return [[("🔁 Run again", f"again:{rid}"), ("📄 Full output", f"full:{rid}")]]
+    row = [("📄 Full output", f"full:{rid}")]
+    if not results[rid].request:        # a request runs only once
+        row.insert(0, ("🔁 Run again", f"again:{rid}"))
+    return [row]
 
 
 def follow(j):
@@ -501,7 +517,7 @@ def follow(j):
             if now - last < (3 if msg else 1.5):
                 continue
             last = now
-            text = f"⏳ {head(j.command, 200)}\n\n{tail(clean(bytes(j.out[-20000:])), 2500)}"
+            text = f"⏳ {head(j.title, 200)}\n\n{tail(clean(bytes(j.out[-20000:])), 2500)}"
             if text == shown:
                 continue
             shown = text
@@ -531,7 +547,7 @@ def follow(j):
             report_busy()
     log("AUDIT exit", code)
     icon = "⛔" if j.stopped else "✅" if code == 0 else f"⚠️ Code {code}"
-    j.head = (f"{icon} {head(cwd, 200)} $ {head(j.command, 200)} ({time.time() - j.start:.0f} s)")
+    j.head = (f"{icon} {head(cwd, 200)} $ {head(j.title, 200)} ({time.time() - j.start:.0f} s)")
     rid = secrets.token_hex(8)
     with lock:
         results[rid] = j       # kept before sending, so /last works after a network failure
@@ -597,8 +613,10 @@ def show_system():
     middle = [("📄 Last output", "last")]
     if updates.installed(NAME):
         middle.insert(0, ("🤖 Bot updates", "upd"))
-    send("🔌 System", [[("🔎 Check updates", "act:check"), ("⬆️ Install updates", "act:upgrade")], middle,
-                       [("🔁 Reboot Pi", "act:reboot"), ("⏻ Shut down Pi", "act:poweroff")]])
+    rows = [[("🔎 Check updates", "act:check"), ("⬆️ Install updates", "act:upgrade")], middle]
+    if store:
+        rows.append([("📥 Requests from programs", "reqset:")])
+    send("🔌 System", rows + [[("🔁 Reboot Pi", "act:reboot"), ("⏻ Shut down Pi", "act:poweroff")]])
 
 
 def action(key):
@@ -615,10 +633,13 @@ def action(key):
 
 
 def submit(command, ask=False, note=""):
-    if job:
+    global review
+    if job or batch:
         return send("A command is already running. /stop cancels it.")
     level, reason = guard.check(command)
     pending.clear()
+    if review and review["needed"]:     # another command ends the wait for a request's code
+        review = None
     if level == guard.OK and not ask:
         return start(command, ask, note)
     cid = secrets.token_hex(8)
@@ -648,6 +669,305 @@ def confirm_critical(code):
     if state["blocked_until"] > time.time():
         set_lock(True)
     send(code_error(result))
+
+
+# ---------------------------------------------------------------- Requests from programs
+
+REVIEW_ROW = [[("📥 Review", "req")]]
+NOT_WAITING = "This request is no longer waiting. Nothing was run."
+
+
+def waiting_text(count):
+    return f"{count} request{'' if count == 1 else 's'} waiting" if count else "No requests waiting"
+
+
+def more_rows():
+    return REVIEW_ROW if store.waiting() else None
+
+
+def request_uids():
+    """Who may use the socket; never root or the user of this bot."""
+    names = os.environ.get("REQUEST_USERS", approvals.DEFAULT_USERS).replace(",", " ").split()
+    return approvals.user_ids([n for n in names if n not in ("root", NAME)]) - {0}
+
+
+def requests_enabled():
+    return bool(state.get("requests_enabled", True))
+
+
+def shown_record(view):
+    """True while the request on screen still waits with the content that was shown."""
+    return any(rid == view["rid"] and approvals.digest(record) == view["digest"]
+               for rid, record in store.waiting())
+
+
+def remove_buttons(msg_id):
+    try:
+        api("editMessageReplyMarkup", chat_id=ALLOWED, message_id=msg_id, reply_markup=inline([]))
+    except RuntimeError:
+        pass
+
+
+def show_requests():
+    """Show the oldest waiting request completely; buttons only if every part arrived."""
+    global review
+    review = None
+    if not store:
+        return send("Requests from programs are not available.")
+    waiting = store.waiting()
+    if not waiting:
+        return send("No requests waiting.")
+    rid, record = waiting[0]
+    digest = approvals.digest(record)
+    try:
+        sender = pwd.getpwuid(record["uid"]).pw_name
+    except KeyError:
+        sender = str(record["uid"])
+    notes = []
+    for command in record["commands"]:
+        level, reason = guard.check(command)
+        notes.append("" if level == guard.OK else
+                     f"🛑 {reason}. Needs a new code." if level == guard.CRITICAL else f"⚠️ {reason}.")
+    header = [f"Request 1 of {len(waiting)}", f"Sent by the account: {sender}",
+              f"Starts in: {HOME}", f"Check value: {digest[:12]}"]
+    parts = approvals.pages(record, header=header, notes=notes)
+    token = secrets.token_hex(8)
+    try:
+        for part in parts[:-1]:
+            send(part, raw=True)
+        send(parts[-1], [[("✅ Run", f"reqrun:{token}"), ("❌ Reject", f"reqno:{token}")]], raw=True)
+    except RuntimeError as e:
+        log("request not shown:", e)
+        return send("⚠️ The request could not be shown completely. Open it again.", REVIEW_ROW)
+    review = {"token": token, "rid": rid, "digest": digest, "commands": tuple(record["commands"]),
+              "expiry": time.monotonic() + REVIEW_TTL, "needed": [], "approved": set()}
+
+
+def current_review(token):
+    if review and review["token"] == token and review["expiry"] >= time.monotonic():
+        return review
+    send("This button has expired or was already used.", more_rows())
+    return None
+
+
+def reject_request(token, msg_id):
+    global review
+    if not store or not current_review(token):
+        return
+    with lock:
+        rid, review = review["rid"], None
+        done = store.reject(rid)
+    remove_buttons(msg_id)
+    if not done:
+        return send("This request could not be rejected; it may not be waiting any more.", more_rows())
+    log("AUDIT request rejected", rid)
+    send("❌ Rejected.", more_rows())
+
+
+def approve(token, msg_id):
+    """The Run button: confirms everything except critical commands, which need codes."""
+    global review
+    if not store:
+        return
+    view = current_review(token)
+    if not view:
+        return
+    if view["needed"]:
+        return send("Waiting for your 6-digit code.", [[("Cancel", "cancel")]])
+    if job or batch:
+        return send("A command is already running. The request keeps waiting; tap Run again later.")
+    if installing():
+        return send("An update is being installed. Tap Run again later.")
+    if not shown_record(view):
+        review = None
+        remove_buttons(msg_id)
+        return send(NOT_WAITING, more_rows())
+    view["approved"] = set()
+    view["needed"] = [i for i, c in enumerate(view["commands"]) if guard.check(c)[0] == guard.CRITICAL]
+    if view["needed"]:
+        pending.clear()
+        remove_buttons(msg_id)
+        return ask_code(CONFIRM_TTL)
+    if launch(view):
+        remove_buttons(msg_id)
+
+
+def ask_code(seconds):
+    index = review["needed"][0]
+    command = review["commands"][index]
+    review["code_expiry"] = time.monotonic() + seconds
+    text = approvals.visible(command)
+    for start_at in range(0, len(text), 1500):      # in parts, never shortened
+        send(text[start_at:start_at + 1500], pre=True)
+    send(f"🛑 {guard.check(command)[1]}.\nSend a new 6-digit code to approve command {index + 1} of "
+         f"{len(review['commands'])} (above). Nothing runs before every code is in.", [[("Cancel", "cancel")]])
+
+
+def request_code(code):
+    """A code sent while a request with critical commands waits for it."""
+    global review
+    view = review
+    if view["code_expiry"] < time.monotonic():
+        review = None
+        return send("This confirmation has expired. Nothing was run.", more_rows())
+    if not shown_record(view):          # checked first, so that no code is used up
+        review = None
+        return send(NOT_WAITING, more_rows())
+    result = check_code(code)
+    if result is not True:
+        if state["blocked_until"] > time.time():
+            set_lock(True)
+        return send(code_error(result))
+    view["approved"].add(view["needed"].pop(0))
+    if view["needed"]:
+        return ask_code(LATER_CODE_TTL)
+    launch(view)
+
+
+def launch(view):
+    """Start the approved request; True if it started."""
+    global batch, review
+    with lock:
+        if not is_unlocked():
+            review = None
+            send("🔒 Locked. Nothing was run.")
+            return False
+        if job or batch:
+            review = None
+            send("A command is already running. Nothing was run.", REVIEW_ROW)
+            return False
+        if polling:
+            updates.notify("polling busy=1")
+        run = None
+        try:
+            if installing():
+                review = None
+                send("An update is being installed. Nothing was run.", REVIEW_ROW)
+                return False
+            review = None
+            commands = store.claim(view["rid"], view["digest"])
+            if commands is None:
+                send(NOT_WAITING, more_rows())
+                return False
+            if any(guard.check(c)[0] == guard.CRITICAL and i not in view["approved"]
+                   for i, c in enumerate(commands)):
+                store.finish(view["rid"], "failed")
+                send("⚠️ A critical command has no code. Nothing was run.")
+                return False
+            pending.clear()
+            log("AUDIT request approved", view["rid"], view["digest"][:12])
+            run = batch = {"id": view["rid"], "stopped": False}
+        finally:
+            if run is None:
+                report_busy()
+    threading.Thread(target=run_request, args=(run, commands), daemon=True).start()
+    return True
+
+
+def run_request(run, commands):
+    """Run the commands one after another; the first failure or Stop ends the run."""
+    global job, batch, cwd
+    rid, total, ran, outcome, j = run["id"], len(commands), 0, "failed", None
+    before = cwd
+    try:
+        send(f"▶️ Approved. Running {total} command{'' if total == 1 else 's'}.", [[("⛔ Stop", "stop")]])
+    except RuntimeError as e:
+        log(e)
+    try:
+        cwd = str(HOME)
+        for number, command in enumerate(commands, 1):
+            with lock:
+                if run["stopped"]:
+                    break
+                log("AUDIT run request", rid, number, json.dumps(redact(command)))
+                job = j = Job(command, title=f"📥 {number}/{total} {approvals.visible(command, ' ')}")
+            follow(j)
+            code = j.proc.returncode
+            ran = number
+            if not store.progress(rid, code if code >= 0 else 128 - code):
+                break
+            if code or j.stopped or run["stopped"]:
+                break
+        else:
+            outcome = "done"
+    except Exception as e:
+        log("request failed:", repr(e))
+        if j and j.proc.poll() is None:
+            j.stop()
+    finally:
+        cwd = before
+        saved = store.finish(rid, outcome)
+        with lock:
+            batch = None
+            report_busy()
+    log("AUDIT request", rid, outcome)
+    text = (f"✅ Request done: {total} of {total} commands ran." if outcome == "done" else
+            f"⚠️ Request failed: {ran} of {total} commands ran.")
+    if not saved:
+        text += "\nThe result could not be saved."
+    try:
+        send(text, more_rows())
+    except RuntimeError as e:
+        log("result not delivered:", e)
+
+
+def show_request_settings(msg_id):
+    on = requests_enabled()
+    text = (f"📥 Requests from programs: {'on' if on else 'off'}\n\nLocal programs can ask to run commands. "
+            f"Nothing runs without your approval.\n{waiting_text(len(store.waiting()))}.")
+    rows = [[("Turn off", "reqset:off") if on else ("Turn on", "reqset:on")]]
+    edit(msg_id, text, rows + (more_rows() or []))
+
+
+def set_requests(value, msg_id):
+    if not store:
+        return send("Requests from programs are not available.")
+    if value in ("on", "off"):
+        with lock:
+            state["requests_enabled"] = value == "on"
+            save()
+        log("AUDIT requests", value)
+        return show_request_settings(msg_id)
+    show_request_settings(None)
+
+
+def sync_notice():
+    """Keep one message that says how many requests wait, and nothing else about them."""
+    count = len(store.waiting())
+    old = state.get("request_notice") or {}
+    if count == old.get("count", 0):
+        return
+    msg_id, sent = old.get("id"), old.get("sent", 0)
+    rows = REVIEW_ROW if count else []
+    if msg_id and (old.get("count") or not count):
+        try:
+            # Not edit(): it would send a second message after any network error.
+            api("editMessageText", chat_id=ALLOWED, message_id=msg_id, text=waiting_text(count),
+                parse_mode="HTML", reply_markup=inline(rows))
+        except RuntimeError as e:
+            if ": 400" not in str(e):
+                raise
+            if "not modified" not in str(e):
+                msg_id = None           # the message is gone
+    elif count:
+        msg_id = None
+    if not msg_id and count:
+        if 0 <= time.time() - sent < NOTICE_EVERY:
+            return
+        msg_id, sent = send(waiting_text(count), rows)["message_id"], time.time()
+    with lock:
+        state["request_notice"] = {"id": msg_id, "count": count, "sent": sent}
+        save()
+
+
+def watch_requests():
+    while True:
+        try:
+            sync_notice()
+        except Exception as e:
+            log("request notice failed:", repr(e))
+            time.sleep(5)
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------- Bot updates
@@ -734,7 +1054,7 @@ def install_update(commit, msg_id):
         return
     if status.get("state") == "needs_root":
         return send(ROOT_STEPS)
-    if job:
+    if job or batch:
         return send("A command is running. Wait for it or /stop it, then install.")
     log("AUDIT install", commit)
     try:
@@ -831,6 +1151,14 @@ def reject(sender):
         send(f"🚨 Unauthorized access attempt from Telegram ID {sender}. It was ignored.")
 
 
+def cancel_confirmations():
+    """Forget every open confirmation; a request keeps waiting."""
+    global review
+    pending.clear()
+    if review and review["needed"]:
+        review = None
+
+
 def handle(update):
     global last_active
     cb = update.get("callback_query")
@@ -865,7 +1193,7 @@ def handle(update):
     if name == "lock":
         set_lock(True)
         log("AUDIT locked")
-        return send("🔒 Locked." + (" The running command continues." if job else ""))
+        return send("🔒 Locked." + (" The running command continues." if job or batch else ""))
 
     code = text.replace(" ", "") if re.fullmatch(r"[0-9]{3} ?[0-9]{3}", text) else None
     if not is_unlocked():
@@ -876,6 +1204,9 @@ def handle(update):
 
     last_active = time.monotonic()
     running = job                  # the other thread may clear `job` at any time
+    if code and review and review["needed"]:
+        delete(msg_id)
+        return request_code(code)
     if code and any(p[2] == guard.CRITICAL for p in pending.values()):
         delete(msg_id)
         return confirm_critical(code)
@@ -883,8 +1214,14 @@ def handle(update):
         delete(msg_id)             # never a shell command, never in the log
         return send("That looks like a code. The bot is already unlocked; nothing was run.")
     if name == "stop":
+        with lock:
+            if batch:
+                batch["stopped"] = True
+            running = job
         if running:
             running.stop()
+        elif batch:
+            send("Stopping the request.")
         else:
             send("Nothing is running.")
     elif name == "enter":
@@ -897,13 +1234,13 @@ def handle(update):
         if not entry or entry[1] < time.monotonic() or entry[2] == guard.CRITICAL:
             pending.pop(arg, None)
             return edit(msg_id, "This confirmation has expired. Send the command again.")
-        if running:
+        if running or batch:
             return send("A command is already running. /stop cancels it.")
         del pending[arg]
         edit(msg_id, "▶️ Confirmed:\n\n" + head(entry[0], 3000))
         start(entry[0], entry[3], entry[4])
     elif name == "cancel" and cb:
-        pending.clear()
+        cancel_confirmations()
         edit(msg_id, "Not run.")
     elif name in ("again", "full") and cb:
         old = results.get(arg)
@@ -911,6 +1248,8 @@ def handle(update):
             return send("This output is no longer available.")
         if name == "full":
             send_output(old)
+        elif old.request:
+            send("A request runs only once.")
         else:
             submit(old.command, old.ask, old.note)
     elif name in stats.VIEWS and not cb:
@@ -937,6 +1276,14 @@ def handle(update):
             state["skipped"] = arg
             save()
             edit(msg_id, "Skipped. Bot updates still shows it.")
+    elif name == "req" and cb:
+        show_requests()
+    elif name == "reqrun" and cb:
+        approve(arg, msg_id)
+    elif name == "reqno" and cb:
+        reject_request(arg, msg_id)
+    elif name == "reqset" and cb:
+        set_requests(arg, msg_id)
     elif cb:
         return
     elif not text:
@@ -949,9 +1296,15 @@ def handle(update):
 
 
 def main():
-    global polling
+    global polling, store
     configure()
+    sock = approvals.take_socket()      # before anything can start another program
     warning = load()
+    interrupted = 0
+    if sock:
+        store = approvals.Store(STATE_FILE.with_name("requests.json"))
+        interrupted = store.recover()   # before the first connection is answered
+        approvals.serve(sock, store, request_uids, requests_enabled)
     updates.notify(ready=True)
     status = updates.read_status(NAME) or {}
     if status.get("state") == "installing":
@@ -960,7 +1313,7 @@ def main():
     log("terminal bot", __version__, "started")
     while True:
         try:
-            batch = api("getUpdates", 70 if polling else 30, offset=state["offset"],
+            received = api("getUpdates", 70 if polling else 30, offset=state["offset"],
                         timeout=50 if polling else 0, allowed_updates=["message", "callback_query"])
         except RuntimeError as e:
             log(e)
@@ -978,10 +1331,17 @@ def main():
                     {"command": "help", "description": "Help"}])
                 if warning:
                     send(warning)
+                if store and store.warning:
+                    send("⚠️ " + store.warning)
+                if interrupted:
+                    send(f"⚠️ A restart interrupted {interrupted} request{'' if interrupted == 1 else 's'}. "
+                         "Marked as failed; nothing is run again.")
             except RuntimeError as e:
                 log(e)
             threading.Thread(target=watch, daemon=True).start()
-        for u in batch:
+            if store:
+                threading.Thread(target=watch_requests, daemon=True).start()
+        for u in received:
             # Saved first, so a command such as "reboot" can never run twice.
             state["offset"] = u["update_id"] + 1
             save()

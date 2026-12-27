@@ -38,6 +38,22 @@ class RepoTest(unittest.TestCase):
             with open(path, "rb") as f:
                 compile(f.read(), path, "exec")
 
+    def test_approval_socket(self):
+        def read(*path):
+            with open(os.path.join(ROOT, *path), encoding="utf-8") as f:
+                return f.read()
+        unit = read("system", "termbot-approval.socket")
+        lines = unit.splitlines()
+        self.assertIn("SocketMode=0660", lines)
+        listen = [line for line in lines if line.startswith("Listen")]
+        self.assertEqual(listen, ["ListenStream=/run/termbot-approval.sock"])     # no network port
+        self.assertNotIn("[Install]", unit)
+        self.assertIn("Sockets=termbot-approval.socket", read("system", "termbot.service").splitlines())
+        install = read("install.sh")
+        self.assertIn('"$name-approval.socket"', install)
+        self.assertIn('socket_access "$name-approval"', install)
+        self.assertNotRegex(install, r"systemctl (start|restart|enable)[^\n]*approval")
+
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is missing")
     def test_units(self):
         units = [p for pattern in ("*.service", "*.socket", "*.timer")

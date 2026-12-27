@@ -14,7 +14,8 @@ from pathlib import Path
 FLAGS = {0: "Undervoltage", 1: "Freq capped", 2: "Throttled", 3: "Temp limit"}
 SERVICES = ("claudebot", "termbot", "ssh")
 # The bot's own settings, not passed on to other programs.
-PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "STATE_DIRECTORY", "ALLOWED_USER", "TELEGRAM_API", "NOTIFY_SOCKET")
+PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "STATE_DIRECTORY", "ALLOWED_USER", "TELEGRAM_API", "NOTIFY_SOCKET",
+               "REQUEST_USERS")
 INTERVAL = 60
 history = deque(maxlen=7 * 24 * 60)    # (time, temp, cpu %, memory %, throttle flags)
 

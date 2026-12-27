@@ -210,12 +210,15 @@ class UpdaterTest(unittest.TestCase):
 
     def test_needs_root(self):
         self.installed_first()
-        new = self.commit(files={"bot/bot.py": bot("2.0.0", 2), "system/x": "1"})
+        new = self.commit(files={"bot/bot.py": bot("2.0.0", up.SYSTEM_VERSION + 1), "system/x": "1"})
         self.check()
         status = self.updater.status()
         self.assertEqual((status["state"], status["system_changed"]), ("needs_root", True))
         with self.assertRaisesRegex(up.Refused, "needs_root"):
             self.updater.run_install(new)
+
+    def test_request_module_is_installed(self):
+        self.assertIn("approvals.py", up.FILES)
 
     def test_readme_change_is_no_update(self):
         self.installed_first()

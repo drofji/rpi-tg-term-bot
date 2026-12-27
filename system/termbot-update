@@ -26,8 +26,8 @@ import unicodedata
 NAME = "termbot"
 REPO_URL = "https://github.com/drofji/rpi-tg-term-bot"
 BRANCH = "main"
-SYSTEM_VERSION = 1
-FILES = ("bot.py", "stats.py", "guard.py", "updates.py")
+SYSTEM_VERSION = 2
+FILES = ("bot.py", "stats.py", "guard.py", "updates.py", "approvals.py")
 SOCKET_MAY_INSTALL = False      # only root (the unlocked terminal bot) may install
 WAIT_FOR_IDLE = False           # a running command refuses the installation
 # --- end profile ---

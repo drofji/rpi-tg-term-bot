@@ -111,22 +111,24 @@ fi
 # 5. Updater, its units and the release of this commit
 install -m 755 "$src/system/$name-update" /usr/local/bin/$name-update
 for unit in "$name-update.socket" "$name-update@.service" "$name-update-install@.service" \
-    "$name-update-check.service" "$name-update-check.timer"; do
+    "$name-update-check.service" "$name-update-check.timer" "$name-approval.socket"; do
     install -m 644 "$src/system/$unit" "$units/$unit"
 done
-# Both bots may connect: termbot as owner of the socket, claudebot through its group.
+# termbot connects as owner of a socket, claudebot through its group (root without one).
+# The approval socket is started with the bot, never by hand.
 socket_access() {
     group=root
     getent group claudebot >/dev/null && group=claudebot
     owner=root
     id termbot >/dev/null 2>&1 && owner=termbot
-    install -d -m 755 "$units/$1-update.socket.d"
+    install -d -m 755 "$units/$1.socket.d"
     printf '[Socket]\nSocketUser=%s\nSocketGroup=%s\n' "$owner" "$group" \
-        > "$units/$1-update.socket.d/access.conf"
+        > "$units/$1.socket.d/access.conf"
 }
-socket_access "$name"
+socket_access "$name-update"
+socket_access "$name-approval"
 if [ -f "$units/$other-update.socket" ]; then
-    socket_access "$other"
+    socket_access "$other-update"
 fi
 systemctl daemon-reload
 systemctl enable --quiet "$name-update.socket" "$name-update-check.timer"

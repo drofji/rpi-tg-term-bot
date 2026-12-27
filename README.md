@@ -10,6 +10,7 @@ second factor. No open ports: the bot only calls Telegram.
 - Buttons for status, temperature, history, processes, storage, network, services,
   system updates, reboot and shutdown.
 - Confirmation before risky commands; a new code for the most dangerous ones.
+- Command requests from other local programs, run only after you approve them.
 - Updates of the bot itself, reviewed and confirmed in the chat, with automatic rollback.
 - Buttons for a local `router` program and for
   [rpi-tg-claude-bot](https://github.com/drofji/rpi-tg-claude-bot), only if they exist.
@@ -49,7 +50,10 @@ Wait for "Updated", then unlock the bot with a code.
 
 ```
 ALLOWED_USER=123456789
+REQUEST_USERS=claudebot
 ```
+
+`REQUEST_USERS` is optional, see [Requests from programs](#requests-from-programs).
 
 The token and the TOTP secret are in `/etc/termbot/token` and `/etc/termbot/totp`.
 `sudo termbot-2fa` shows the QR code again, `sudo termbot-2fa new` creates a new secret
@@ -68,6 +72,92 @@ Send the 6-digit code to unlock. The bot locks after 15 minutes without activity
   `/lock` locks, `/help` explains.
 
 Full-screen programs such as `nano`, `vim` or `top` do not work.
+
+## Requests from programs
+
+Other programs on the Pi, above all
+[rpi-tg-claude-bot](https://github.com/drofji/rpi-tg-claude-bot), can ask this bot to run
+commands. Nothing runs until you have unlocked the bot and approved the request.
+
+### Setup
+
+`install.sh` installs `termbot-approval.socket`. An update from a version before 0.2.0
+needs the root commands once:
+
+```
+sudo git -C /root/term pull
+sudo sh /root/term/install.sh
+```
+
+The socket gets the group `claudebot` if that group exists. If the Claude bot is
+installed later, run `install.sh` again. Turn the feature on or off in the unlocked bot:
+System, Requests from programs. It is on by default. Off refuses new requests; waiting
+ones can still be reviewed or cancelled.
+
+### In the chat
+
+- While requests wait, one message says "N requests waiting" with a Review button. It
+  contains nothing else and is updated in place.
+- After unlocking, the oldest request is shown completely: purpose, description and every
+  command, with invisible and direction changing characters spelled out. Then Run or
+  Reject. The buttons work for 10 minutes or until the bot locks.
+- Run confirms risky commands. Each command of the most dangerous kind needs its own new
+  code, all of them before anything runs.
+- Commands run one after another, starting in the home directory. The first failure or
+  Stop ends the run. A run that was started continues if the bot locks.
+- If the bot is busy, the request waits; tap Run again later.
+- A restart during a run marks the request `failed`. It is never run again.
+
+### Protocol v1
+
+Unix socket `/run/termbot-approval.sock`, no network port. One connection carries one
+JSON line (at most 32 KB with the newline) and gets one JSON line back.
+
+```
+{"v":1,"op":"hello"}
+{"ok":true,"v":1,"enabled":true}
+
+{"v":1,"op":"submit","project":"demo","reason":"update","description":"Install updates","commands":["sudo apt-get update","uptime"]}
+{"ok":true,"id":"0123456789abcdef0123456789abcdef"}
+
+{"v":1,"op":"status","id":"0123456789abcdef0123456789abcdef"}
+{"ok":true,"state":"failed","exit_codes":[0,1]}
+
+{"v":1,"op":"cancel","id":"0123456789abcdef0123456789abcdef"}
+{"ok":true}
+```
+
+States: `pending`, `running`, `done`, `failed`, `rejected`, `expired`. The sender never
+gets the output. `cancel` works only while pending and deletes the request, so `status`
+then answers `not_found`. `project`, `reason` and `description` are optional. Unknown
+keys and operations are refused.
+
+Errors look like `{"ok":false,"error":"not_found"}`:
+
+| Error | Meaning |
+|---|---|
+| `bad_request` | not valid JSON, unknown key or operation, or a limit exceeded |
+| `disabled` | requests are turned off (`submit` only) |
+| `too_many` | 20 requests are already waiting |
+| `not_found` | unknown, cancelled or someone else's id; for `cancel` also not pending |
+| `unavailable` | this user is not allowed, or the request cannot be saved |
+
+Limits: 1 to 10 commands of up to 2000 characters, `project` 100, `reason` 200,
+`description` 1000, 20 waiting requests. A request expires after 24 hours.
+
+Clients need a timeout and must treat no answer as unavailable (the socket can exist
+while the bot does not answer). Send UTF-8, not `\u` escapes, or long non-ASCII texts
+exceed 32 KB.
+
+### Access and security
+
+- The socket has mode 0660, owner `termbot`, group `claudebot`. The bot also checks the
+  sender's user id against `REQUEST_USERS`; `root` and `termbot` are never accepted.
+- **The sender is not trusted.** The socket can submit, query and cancel, never approve.
+- **Reading the commands is the real check.** The risk rules protect against mistakes,
+  not against a program that means harm. Project, reason and description are the
+  sender's claims. Reject what you do not understand.
+- An allowed sender can fill all 20 places. Turning the feature off stops that.
 
 ## Updates
 

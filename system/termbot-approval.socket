@@ -1,0 +1,12 @@
+[Unit]
+Description=Command requests for the Telegram terminal bot
+PartOf=termbot.service
+
+[Socket]
+ListenStream=/run/termbot-approval.sock
+Service=termbot.service
+FileDescriptorName=approval
+# install.sh sets the user and group in a drop-in.
+SocketMode=0660
+Backlog=16
+RemoveOnStop=yes

@@ -8,6 +8,7 @@ After=network-online.target
 Type=notify
 NotifyAccess=main
 User=termbot
+Sockets=termbot-approval.socket
 WorkingDirectory=/home/termbot
 Environment=HOME=/home/termbot
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
